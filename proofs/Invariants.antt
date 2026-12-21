@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use ThisTarget, ◌≡◌
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.rattle_time.crate.given {𝓁} use civil_from_days-given, days_from_year0-given
+
+abbrev pub days_from_year0 : days_from_year0-given
+days_from_year0 = record {
+  loop-left = λ now. (now.left ≤ now.year) × (now.days + 366 * now.left ≤ 366 * now.year);
+  loop-left-measure = λ now. now.left;
+  loop-y = λ now. (now.y ≤ now.left) × (now.days + 366 * (now.left - now.y) ≤ 366 * now.year);
+  loop-y-measure = λ now. now.left - now.y;
+  loop-m = λ now. (now.m ≤ 12) × (now.days + 31 * (12 - now.m) ≤ 366 * now.year + 372);
+  loop-m-measure = λ now. 12 - now.m;
+}
+
+abbrev pub civil_from_days : civil_from_days-given
+civil_from_days = record {
+  loop-era = λ now. (now.era ≤ 24) × (now.rem ≤ now.days);
+  loop-era-measure = λ now. 24 - now.era;
+  loop-yoe = λ now. (now.yoe ≤ 399) × (now.era ≤ 24) × (now.rem ≤ now.days);
+  loop-yoe-measure = λ now. 399 - now.yoe;
+  loop-month = λ now. (now.month ≤ 12) × (now.yoe ≤ 399) × (now.era ≤ 24) × (now.rem ≤ now.days);
+  loop-month-measure = λ now. 12 - now.month;
+}

@@ -1,0 +1,400 @@
+//! Civil dates and times for Rattle: epoch seconds to and from a proleptic
+//! Gregorian date and time in UTC, RFC 3339 formatting and strict parsing,
+//! day of the week, leap years and month lengths.
+//!
+//! This is plain Rattle, not the Rust dialect. `#![total]` and `#![never_panics]`
+//! together say that every function here terminates and none of them can panic:
+//! no overflow, no index out of range, no checked cast that does not fit. The
+//! compiler refuses the build unless each of those is discharged, so the claim
+//! is checked rather than asserted. What the functions compute is pinned by the
+//! differential tests against Python's `datetime`, not by a proof.
+//!
+//! UTC only. There is no timezone database and no leap-second table: every day
+//! has exactly 86 400 seconds, as in POSIX time. A caller that wants a fixed
+//! offset adds it to the epoch seconds itself.
+//!
+//! The supported range is `0000-01-01T00:00:00Z` (`MIN_EPOCH`) through
+//! `9999-12-31T23:59:59Z` (`MAX_EPOCH`) inclusive — exactly the years that
+//! RFC 3339's four-digit year can write. Anything outside it is `None`, never a
+//! wrapped or clamped value.
+
+#![total]
+#![never_panics]
+#![targets("x86_64-linux")]
+
+/// `0000-01-01T00:00:00Z`, the first second this crate represents.
+pub const MIN_EPOCH: i64 = -62_167_219_200;
+/// `9999-12-31T23:59:59Z`, the last second this crate represents.
+pub const MAX_EPOCH: i64 = 253_402_300_799;
+/// The largest year accepted. The smallest is 0 (1 BC in the proleptic calendar).
+pub const MAX_YEAR: u32 = 9999;
+/// Length of an RFC 3339 timestamp in the one form this crate writes and reads.
+pub const RFC3339_LEN: usize = 20;
+
+/// Days in 400 Gregorian years; the calendar repeats with this period.
+const DAYS_PER_ERA: u64 = 146_097;
+/// Days from 0000-01-01 to 1970-01-01.
+const DAYS_TO_UNIX: u64 = 719_528;
+
+/// A UTC date and time of day, to the second.
+///
+/// The fields are public, so a value may hold anything; every function that
+/// takes one validates it first and returns `None` if it is not a real instant
+/// in the supported range.
+#[derive(Drop, Debug, PartialEq, Eq)]
+pub struct DateTime {
+    pub year: u32,
+    /// 1 to 12.
+    pub month: u32,
+    /// 1 to the length of the month.
+    pub day: u32,
+    /// 0 to 23.
+    pub hour: u32,
+    /// 0 to 59.
+    pub minute: u32,
+    /// 0 to 59. A leap second (`60`) is not representable.
+    pub second: u32,
+}
+
+/// The day of the week. `iso_number` gives ISO 8601's numbering, Monday = 1.
+#[derive(Drop, Debug, PartialEq, Eq)]
+pub enum Weekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+/// ISO 8601's number for a weekday: Monday is 1 and Sunday is 7.
+pub fn iso_number(day: &Weekday) -> u32 {
+    match day {
+        Weekday::Monday => 1,
+        Weekday::Tuesday => 2,
+        Weekday::Wednesday => 3,
+        Weekday::Thursday => 4,
+        Weekday::Friday => 5,
+        Weekday::Saturday => 6,
+        Weekday::Sunday => 7,
+    }
+}
+
+/// Gregorian leap-year rule, for any year: divisible by 4, except centuries,
+/// except every fourth century. So 2000 is a leap year and 1900 and 2100 are not.
+pub fn is_leap_year(year: u32) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+/// Days in a month of a year, or `None` if `month` is not 1 to 12.
+///
+/// Any year is accepted here; the leap rule does not depend on the range.
+pub fn days_in_month(year: u32, month: u32) -> Option<u32> {
+    if month < 1 || month > 12 {
+        return None;
+    }
+    Some(month_len(is_leap_year(year), month))
+}
+
+/// Month length given whether the year is a leap year. An out-of-range month
+/// gets 31; every public caller has refused one before it gets here.
+fn month_len(leap: bool, month: u32) -> u32
+    ensures { result ≤ 31 }
+{
+    if month == 2 {
+        if leap { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+fn year_len(year: u32) -> u64
+    ensures { result ≤ 366 }
+{
+    if is_leap_year(year) { 366 } else { 365 }
+}
+
+/// Whether the six fields name a real instant in the supported range.
+pub fn is_valid(dt: &DateTime) -> bool {
+    dt.year <= MAX_YEAR
+        && dt.month >= 1
+        && dt.month <= 12
+        && dt.day >= 1
+        && dt.day <= month_len(is_leap_year(dt.year), dt.month)
+        && dt.hour < 24
+        && dt.minute < 60
+        && dt.second < 60
+}
+
+/// Days from 0000-01-01 to the given date.
+///
+/// Callers validate the date first, but this has no precondition: it is safe
+/// for every `u32` triple, and its result is bounded for every one, which is
+/// what lets `to_epoch` multiply by 86 400 without a range argument.
+fn days_from_year0(year: u32, month: u32, day: u32) -> u64
+    ensures { result ≤ 366 * year + 372 + day }
+{
+    // Whole 400-year eras first, by subtraction rather than division, so that
+    // the bound on `days` is a plain sum the prover can follow. 146 097 days in
+    // an era is under 400 × 366, which is the slack the invariant uses.
+    let mut days: u64 = 0;
+    let mut left: u32 = year;
+    while left >= 400 {
+        left -= 400;
+        days += DAYS_PER_ERA;
+    }
+    // The calendar repeats every 400 years, so year `left` of an era has the
+    // same length as year `left` itself.
+    let mut y: u32 = 0;
+    while y < left {
+        days += year_len(y);
+        y += 1;
+    }
+    let leap = is_leap_year(year);
+    let mut m: u32 = 1;
+    while m < month && m < 12 {
+        days += month_len(leap, m) as u64;
+        m += 1;
+    }
+    // A day of 0 never arrives from a public caller; treating it as day 1 keeps
+    // this function total without a `requires`.
+    let into: u64 = if day == 0 { 0 } else { (day - 1) as u64 };
+    days + into
+}
+
+/// Epoch seconds for a date and time, or `None` if it is not valid or not in
+/// the supported range.
+pub fn to_epoch(dt: &DateTime) -> Option<i64> {
+    if !is_valid(dt) {
+        return None;
+    }
+    let days = days_from_year0(dt.year, dt.month, dt.day);
+    let secs: u64 = days * 86_400
+        + (dt.hour as u64) * 3_600
+        + (dt.minute as u64) * 60
+        + dt.second as u64;
+    Some((secs as i64) + MIN_EPOCH)
+}
+
+/// The date and time of an epoch second, or `None` outside
+/// `MIN_EPOCH..=MAX_EPOCH`. Negative epochs (before 1970) are handled exactly:
+/// `-1` is `1969-12-31T23:59:59Z`, not a rounding of it toward zero.
+pub fn from_epoch(secs: i64) -> Option<DateTime> {
+    if secs < MIN_EPOCH || secs > MAX_EPOCH {
+        return None;
+    }
+    // Everything below is unsigned, counted from 0000-01-01T00:00:00Z, so that
+    // division rounds the way a calendar needs (down) for negative epochs too.
+    let shifted: u64 = (secs - MIN_EPOCH) as u64;
+    let days: u64 = shifted / 86_400;
+    let sod: u64 = shifted % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    Some(DateTime {
+        year: year,
+        month: month,
+        day: day,
+        hour: (sod / 3_600) as u32,
+        minute: ((sod % 3_600) / 60) as u32,
+        second: (sod % 60) as u32,
+    })
+}
+
+/// Year, month and day for a count of days since 0000-01-01.
+///
+/// Each loop is capped by its counter as well as by `rem`, so termination and
+/// the result's range do not depend on arithmetic about the calendar; that the
+/// caps are never what stops a loop for an in-range input is what the
+/// differential tests check.
+fn civil_from_days(days: u64) -> (u32, u32, u32)
+    requires { days ≤ 3652424 }
+{
+    let mut rem: u64 = days;
+    let mut era: u32 = 0;
+    while era < 24 && rem >= DAYS_PER_ERA {
+        rem -= DAYS_PER_ERA;
+        era += 1;
+    }
+    let mut yoe: u32 = 0;
+    while yoe < 399 {
+        let len = year_len(yoe);
+        if rem < len {
+            break;
+        }
+        rem -= len;
+        yoe += 1;
+    }
+    let leap = is_leap_year(yoe);
+    let mut month: u32 = 1;
+    while month < 12 {
+        let len = month_len(leap, month) as u64;
+        if rem < len {
+            break;
+        }
+        rem -= len;
+        month += 1;
+    }
+    (era * 400 + yoe, month, (rem as u32) + 1)
+}
+
+/// Days since 1970-01-01 for a date, negative before it; `None` if the date is
+/// not valid or not in the supported range.
+pub fn days_from_civil(year: u32, month: u32, day: u32) -> Option<i64> {
+    let probe = DateTime { year: year, month: month, day: day, hour: 0, minute: 0, second: 0 };
+    if !is_valid(&probe) {
+        return None;
+    }
+    let days = days_from_year0(year, month, day);
+    Some((days as i64) - (DAYS_TO_UNIX as i64))
+}
+
+/// The day of the week of an epoch second, or `None` outside the range.
+pub fn weekday(secs: i64) -> Option<Weekday> {
+    if secs < MIN_EPOCH || secs > MAX_EPOCH {
+        return None;
+    }
+    let shifted: u64 = (secs - MIN_EPOCH) as u64;
+    Some(weekday_from_days(shifted / 86_400))
+}
+
+/// The day of the week of a date, or `None` if the date is not valid.
+pub fn weekday_of_date(year: u32, month: u32, day: u32) -> Option<Weekday> {
+    let probe = DateTime { year: year, month: month, day: day, hour: 0, minute: 0, second: 0 };
+    if !is_valid(&probe) {
+        return None;
+    }
+    Some(weekday_from_days(days_from_year0(year, month, day)))
+}
+
+/// 0000-01-01 was a Saturday in the proleptic Gregorian calendar.
+fn weekday_from_days(days: u64) -> Weekday {
+    let n = days % 7;
+    if n == 0 {
+        Weekday::Saturday
+    } else if n == 1 {
+        Weekday::Sunday
+    } else if n == 2 {
+        Weekday::Monday
+    } else if n == 3 {
+        Weekday::Tuesday
+    } else if n == 4 {
+        Weekday::Wednesday
+    } else if n == 5 {
+        Weekday::Thursday
+    } else {
+        Weekday::Friday
+    }
+}
+
+fn digit(v: u32) -> u8 {
+    b'0' + (v % 10) as u8
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` for a date and time, or `None` if it is not valid.
+pub fn format(dt: &DateTime) -> Option<[u8; 20]> {
+    if !is_valid(dt) {
+        return None;
+    }
+    let mut out: [u8; 20] = [0; 20];
+    out[0] = digit(dt.year / 1000);
+    out[1] = digit(dt.year / 100);
+    out[2] = digit(dt.year / 10);
+    out[3] = digit(dt.year);
+    out[4] = b'-';
+    out[5] = digit(dt.month / 10);
+    out[6] = digit(dt.month);
+    out[7] = b'-';
+    out[8] = digit(dt.day / 10);
+    out[9] = digit(dt.day);
+    out[10] = b'T';
+    out[11] = digit(dt.hour / 10);
+    out[12] = digit(dt.hour);
+    out[13] = b':';
+    out[14] = digit(dt.minute / 10);
+    out[15] = digit(dt.minute);
+    out[16] = b':';
+    out[17] = digit(dt.second / 10);
+    out[18] = digit(dt.second);
+    out[19] = b'Z';
+    Some(out)
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` for an epoch second, or `None` outside the range.
+pub fn format_rfc3339(secs: i64) -> Option<[u8; 20]> {
+    match from_epoch(secs) {
+        Some(dt) => format(&dt),
+        None => None,
+    }
+}
+
+/// The value of one ASCII digit, or `None`.
+fn digit_at(s: &[u8], i: usize) -> Option<u32>
+    requires { i < length s.now }
+    ensures { (v : ℕ) → result ≡ Some v → v ≤ 9 }
+{
+    let b = s[i];
+    if b >= b'0' && b <= b'9' {
+        Some((b - b'0') as u32)
+    } else {
+        None
+    }
+}
+
+/// Two digits at `i` and `i + 1`.
+fn two_at(s: &[u8], i: usize) -> Option<u32>
+    requires { i + 1 < length s.now }
+    ensures { (v : ℕ) → result ≡ Some v → v ≤ 99 }
+{
+    match digit_at(s, i) {
+        Some(hi) => match digit_at(s, i + 1) {
+            Some(lo) => Some(hi * 10 + lo),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// Parse exactly `YYYY-MM-DDTHH:MM:SSZ` into its fields, strictly.
+///
+/// Strict means: exactly 20 bytes; ASCII digits where digits go; `-`, `T`, `:`
+/// and `Z` exactly where they go (upper case only); no fractional seconds, no
+/// numeric offset (`+00:00` is refused — this crate is UTC only, and `Z` is the
+/// one spelling it accepts); no leap second; and the date must exist, so
+/// `2023-02-29` and `2024-04-31` are refused rather than rolled forward.
+pub fn parse(s: &[u8]) -> Option<DateTime> {
+    if s.len() != RFC3339_LEN {
+        return None;
+    }
+    if s[4] != b'-' || s[7] != b'-' || s[10] != b'T' || s[13] != b':' || s[16] != b':' || s[19] != b'Z' {
+        return None;
+    }
+    let y_hi = match two_at(s, 0) { Some(v) => v, None => return None };
+    let y_lo = match two_at(s, 2) { Some(v) => v, None => return None };
+    let month = match two_at(s, 5) { Some(v) => v, None => return None };
+    let day = match two_at(s, 8) { Some(v) => v, None => return None };
+    let hour = match two_at(s, 11) { Some(v) => v, None => return None };
+    let minute = match two_at(s, 14) { Some(v) => v, None => return None };
+    let second = match two_at(s, 17) { Some(v) => v, None => return None };
+    let dt = DateTime {
+        year: y_hi * 100 + y_lo,
+        month: month,
+        day: day,
+        hour: hour,
+        minute: minute,
+        second: second,
+    };
+    if !is_valid(&dt) {
+        return None;
+    }
+    Some(dt)
+}
+
+/// Parse a strict RFC 3339 UTC timestamp (see `parse`) to epoch seconds.
+pub fn parse_rfc3339(s: &[u8]) -> Option<i64> {
+    match parse(s) {
+        Some(dt) => to_epoch(&dt),
+        None => None,
+    }
+}
