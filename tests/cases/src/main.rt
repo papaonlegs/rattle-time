@@ -13,7 +13,13 @@
 //!      from it only in the rejected detail.
 //!
 //! Usage: `bazel run //tests/cases:cases -- $PWD/tests/cases/vectors.txt`
-#![dialect(Rust)]
+//!
+//! Plain Rattle, not the Rust dialect. Everything that computes a result is
+//! `#[total]`: it writes the report into a byte buffer, so the build proves the
+//! checks themselves can't panic or hang, whatever `vectors.txt` holds (a
+//! malformed line is a failure, not an abort). Only `main`, which reads the
+//! file and prints the buffer, is `#[unconfined] #[partial]`.
+#![targets("x86_64-linux")]
 
 use std::env;
 use std::fs;
@@ -28,119 +34,116 @@ use rattle_time::{
     to_epoch, weekday, weekday_of_date,
 };
 
+#[total]
 fn put(out: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    let mut i: usize = 0;
-    while i < b.len() {
-        out.push(b[i]);
-        i += 1;
-    }
+    out.extend_from_slice(s.as_bytes());
 }
 
+#[total]
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
-    let mut i: usize = 0;
-    while i < b.len() {
-        out.push(b[i]);
-        i += 1;
-    }
+    out.extend_from_slice(b);
 }
 
 /// Like `put`, but shows a newline as `\n` so each case stays on one line.
+#[total]
 fn put_escaped(out: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    let mut i: usize = 0;
-    while i < b.len() {
-        if b[i] == b'\n' {
+    for b in s.as_bytes().iter() {
+        if *b == b'\n' {
             out.push(b'\\');
             out.push(b'n');
         } else {
-            out.push(b[i]);
+            out.push(*b);
         }
-        i += 1;
     }
 }
 
-fn put_i64(out: &mut Vec<u8>, v: i64) {
-    if v < 0 {
-        out.push(b'-');
-    }
-    // Magnitude as u64 so that i64::MIN prints too.
-    let mut m: u64 = if v < 0 { (v as u64).wrapping_neg() } else { v as u64 };
+#[total]
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    // Ten digits is enough for any u32.
+    let mut m: u32 = v;
     let mut digits: Vec<u8> = Vec::new();
-    if m == 0 {
-        digits.push(b'0');
+    for _ in 0..10 {
+        if m > 0 || digits.is_empty() {
+            digits.push(b'0'.wrapping_add((m % 10) as u8));
+            m = m / 10;
+        }
     }
-    while m > 0 {
-        digits.push(b'0' + (m % 10) as u8);
-        m /= 10;
-    }
-    let mut i = digits.len();
-    while i > 0 {
-        i -= 1;
-        out.push(digits[i]);
+    for d in digits.iter().rev() {
+        out.push(*d);
     }
 }
 
+#[total]
 fn say(out: &mut Vec<u8>, fails: &mut u32, ok: bool, label: &str) {
     put(out, if ok { "ok   " } else { "FAIL " });
     put(out, label);
     out.push(b'\n');
     if !ok {
-        *fails += 1;
+        *fails = fails.saturating_add(1);
     }
 }
 
+#[total]
 fn same(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i: usize = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    a == b
 }
 
-/// A signed decimal field of a vectors line.
-fn num(field: &[u8]) -> i64 {
-    let mut i: usize = 0;
-    let mut neg = false;
-    if field.len() > 0 && field[0] == b'-' {
-        neg = true;
-        i = 1;
+/// A signed decimal field of a vectors line. `None` if it is missing or not a
+/// number, which the caller reports as a malformed line.
+#[total]
+fn num(field: Option<&Vec<u8>>) -> Option<i64> {
+    let f = match field {
+        Some(f) => f.as_slice(),
+        None => return None,
+    };
+    let (neg, digits) = match f.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, f),
+    };
+    if digits.is_empty() || digits.len() > 18 {
+        return None;
     }
     let mut v: i64 = 0;
-    while i < field.len() {
-        v = v * 10 + ((field[i] - b'0') as i64);
-        i += 1;
+    for c in digits.iter() {
+        if *c < b'0' || *c > b'9' {
+            return None;
+        }
+        v = v.saturating_mul(10).saturating_add((*c - b'0') as i64);
     }
-    if neg { -v } else { v }
+    Some(if neg { 0i64.saturating_sub(v) } else { v })
 }
 
-fn fields(line: &[u8]) -> Vec<Vec<u8>> {
+/// A field that must be a `u32`.
+#[total]
+fn num_u32(field: Option<&Vec<u8>>) -> Option<u32> {
+    match num(field) {
+        Some(v) => u32::try_from(v).ok(),
+        None => None,
+    }
+}
+
+#[total]
+fn split(text: &[u8], sep: u8) -> Vec<Vec<u8>> {
     let mut all: Vec<Vec<u8>> = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
-    let mut i: usize = 0;
-    while i < line.len() {
-        if line[i] == b' ' {
+    for b in text.iter() {
+        if *b == sep {
             all.push(cur);
             cur = Vec::new();
         } else {
-            cur.push(line[i]);
+            cur.push(*b);
         }
-        i += 1;
     }
     all.push(cur);
     all
 }
 
+#[total]
 fn dt(year: u32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> DateTime {
     DateTime { year: year, month: month, day: day, hour: hour, minute: minute, second: second }
 }
 
+#[total]
 fn formatted(secs: i64) -> Vec<u8> {
     let mut v: Vec<u8> = Vec::new();
     match format_rfc3339(secs) {
@@ -151,99 +154,118 @@ fn formatted(secs: i64) -> Vec<u8> {
 }
 
 /// Report a mismatch on one vector line, with what was expected.
+#[total]
 fn mismatch(out: &mut Vec<u8>, fails: &mut u32, what: &str, line: &[u8]) {
     put(out, "FAIL ");
     put(out, what);
     put(out, " on vector: ");
     put_bytes(out, line);
     out.push(b'\n');
-    *fails += 1;
+    *fails = fails.saturating_add(1);
 }
 
+/// One `E` line: an epoch, its civil fields, ISO weekday and RFC 3339 text.
+#[total]
+fn epoch_line(out: &mut Vec<u8>, fails: &mut u32, line: &[u8]) -> Option<i64> {
+    let f = split(line, b' ');
+    let e = num(f.get(1))?;
+    let want = dt(
+        num_u32(f.get(2))?, num_u32(f.get(3))?, num_u32(f.get(4))?,
+        num_u32(f.get(5))?, num_u32(f.get(6))?, num_u32(f.get(7))?,
+    );
+    let wd = num_u32(f.get(8))?;
+    let text_form = f.get(9)?.as_slice();
+    match from_epoch(e) {
+        Some(got) => {
+            if got != want {
+                mismatch(out, fails, "from_epoch", line);
+            }
+        }
+        None => mismatch(out, fails, "from_epoch returned None", line),
+    }
+    if to_epoch(&want) != Some(e) {
+        mismatch(out, fails, "to_epoch", line);
+    }
+    if !same(formatted(e).as_slice(), text_form) {
+        mismatch(out, fails, "format_rfc3339", line);
+    }
+    if parse_rfc3339(text_form) != Some(e) {
+        mismatch(out, fails, "parse_rfc3339", line);
+    }
+    match weekday(e) {
+        Some(w) => {
+            if iso_number(&w) != wd {
+                mismatch(out, fails, "weekday", line);
+            }
+        }
+        None => mismatch(out, fails, "weekday returned None", line),
+    }
+    match weekday_of_date(want.year, want.month, want.day) {
+        Some(w) => {
+            if iso_number(&w) != wd {
+                mismatch(out, fails, "weekday_of_date", line);
+            }
+        }
+        None => mismatch(out, fails, "weekday_of_date returned None", line),
+    }
+    Some(e)
+}
+
+/// One `L` line: a year, 1 if it is a leap year, then the length of each month.
+#[total]
+fn year_line(out: &mut Vec<u8>, fails: &mut u32, line: &[u8]) -> Option<()> {
+    let f = split(line, b' ');
+    let y = num_u32(f.get(1))?;
+    let leap = num(f.get(2))? == 1;
+    if is_leap_year(y) != leap {
+        mismatch(out, fails, "is_leap_year", line);
+    }
+    let mut m: u32 = 0;
+    for k in 3..15usize {
+        m = m.saturating_add(1);
+        let want = num_u32(f.get(k))?;
+        if days_in_month(y, m) != Some(want) {
+            mismatch(out, fails, "days_in_month", line);
+        }
+    }
+    Some(())
+}
+
+#[total]
 fn differential(out: &mut Vec<u8>, fails: &mut u32, text: &[u8]) {
     let mut epochs: u32 = 0;
     let mut negatives: u32 = 0;
     let mut years: u32 = 0;
     let bad_before = *fails;
-    let mut start: usize = 0;
-    let mut i: usize = 0;
-    while i <= text.len() {
-        if i == text.len() || text[i] == b'\n' {
-            let line = &text[start..i];
-            start = i + 1;
-            if line.len() > 0 && line[0] == b'E' {
-                let f = fields(line);
-                let e = num(f[1].as_slice());
-                let want = dt(
-                    num(f[2].as_slice()) as u32, num(f[3].as_slice()) as u32,
-                    num(f[4].as_slice()) as u32, num(f[5].as_slice()) as u32,
-                    num(f[6].as_slice()) as u32, num(f[7].as_slice()) as u32,
-                );
-                let wd = num(f[8].as_slice()) as u32;
-                let text_form = f[9].as_slice();
-                epochs += 1;
-                if e < 0 {
-                    negatives += 1;
-                }
-                match from_epoch(e) {
-                    Some(got) => {
-                        if got != want {
-                            mismatch(out, fails, "from_epoch", line);
+    for l in split(text, b'\n').iter() {
+        let line = l.as_slice();
+        match line.first() {
+            Some(b'E') => {
+                epochs = epochs.saturating_add(1);
+                match epoch_line(out, fails, line) {
+                    Some(e) => {
+                        if e < 0 {
+                            negatives = negatives.saturating_add(1);
                         }
                     }
-                    None => mismatch(out, fails, "from_epoch returned None", line),
-                }
-                if to_epoch(&want) != Some(e) {
-                    mismatch(out, fails, "to_epoch", line);
-                }
-                if !same(formatted(e).as_slice(), text_form) {
-                    mismatch(out, fails, "format_rfc3339", line);
-                }
-                if parse_rfc3339(text_form) != Some(e) {
-                    mismatch(out, fails, "parse_rfc3339", line);
-                }
-                match weekday(e) {
-                    Some(w) => {
-                        if iso_number(&w) != wd {
-                            mismatch(out, fails, "weekday", line);
-                        }
-                    }
-                    None => mismatch(out, fails, "weekday returned None", line),
-                }
-                match weekday_of_date(want.year, want.month, want.day) {
-                    Some(w) => {
-                        if iso_number(&w) != wd {
-                            mismatch(out, fails, "weekday_of_date", line);
-                        }
-                    }
-                    None => mismatch(out, fails, "weekday_of_date returned None", line),
-                }
-            } else if line.len() > 0 && line[0] == b'L' {
-                let f = fields(line);
-                let y = num(f[1].as_slice()) as u32;
-                let leap = num(f[2].as_slice()) == 1;
-                years += 1;
-                if is_leap_year(y) != leap {
-                    mismatch(out, fails, "is_leap_year", line);
-                }
-                let mut m: u32 = 1;
-                while m <= 12 {
-                    let want = num(f[(2 + m) as usize].as_slice()) as u32;
-                    if days_in_month(y, m) != Some(want) {
-                        mismatch(out, fails, "days_in_month", line);
-                    }
-                    m += 1;
+                    None => mismatch(out, fails, "malformed line", line),
                 }
             }
+            Some(b'L') => {
+                years = years.saturating_add(1);
+                if year_line(out, fails, line).is_none() {
+                    mismatch(out, fails, "malformed line", line);
+                }
+            }
+            _ => {}
         }
-        i += 1;
     }
     put(out, "differential vs CPython datetime: ");
-    put_i64(out, epochs as i64);
+    put_u32(out, epochs);
     put(out, " epochs (");
-    put_i64(out, negatives as i64);
+    put_u32(out, negatives);
     put(out, " negative) x 6 checks, ");
-    put_i64(out, years as i64);
+    put_u32(out, years);
     put(out, " years x 13 checks\n");
     let ok = epochs > 3000 && negatives > 1000 && years > 400 && *fails == bad_before;
     say(out, fails, ok, "differential: every vector matches");
@@ -251,6 +273,7 @@ fn differential(out: &mut Vec<u8>, fails: &mut u32, text: &[u8]) {
 
 /// A rejected input and its positive control: the control must parse to
 /// `want`, the reject must not parse at all.
+#[total]
 fn reject(out: &mut Vec<u8>, fails: &mut u32, label: &str, bad: &str, good: &str, want: i64) {
     let control = parse_rfc3339(good.as_bytes()) == Some(want);
     let refused = parse_rfc3339(bad.as_bytes()).is_none() && parse(bad.as_bytes()).is_none();
@@ -270,10 +293,11 @@ fn reject(out: &mut Vec<u8>, fails: &mut u32, label: &str, bad: &str, good: &str
     }
     out.push(b'\n');
     if !(control && refused) {
-        *fails += 1;
+        *fails = fails.saturating_add(1);
     }
 }
 
+#[total]
 fn edges(out: &mut Vec<u8>, fails: &mut u32) {
     put(out, "\nrange ends and year 0 (beyond CPython's datetime)\n");
     say(out, fails, MIN_EPOCH == -62167219200 && MAX_EPOCH == 253402300799, "MIN_EPOCH / MAX_EPOCH values");
@@ -318,6 +342,7 @@ fn edges(out: &mut Vec<u8>, fails: &mut u32) {
         "2026-12-21T19:41:13Z round trip");
 }
 
+#[total]
 fn rejections(out: &mut Vec<u8>, fails: &mut u32) {
     put(out, "\nstrict parse: each rejection with a positive control\n");
     reject(out, fails, "month 13", "2023-13-01T00:00:00Z", "2023-12-01T00:00:00Z", 1701388800);
@@ -350,28 +375,43 @@ fn rejections(out: &mut Vec<u8>, fails: &mut u32) {
     reject(out, fails, "empty", "", "1969-12-31T23:59:59Z", -1);
 }
 
-fn main() -> io::Result<ExitCode> {
+/// The whole report for one vectors file, and how many checks failed.
+#[total]
+fn report(text: &[u8]) -> (Vec<u8>, u32) {
     let mut out: Vec<u8> = Vec::new();
     let mut fails: u32 = 0;
-
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        put(&mut out, "usage: cases PATH/TO/vectors.txt\n");
-        io::stderr().write_all(out.as_slice())?;
-        return Ok(ExitCode::from(2));
-    }
-    let text = fs::read_to_string(args[1].as_str())?;
-    differential(&mut out, &mut fails, text.as_bytes());
+    differential(&mut out, &mut fails, text);
     edges(&mut out, &mut fails);
     rejections(&mut out, &mut fails);
-
     out.push(b'\n');
     if fails == 0 {
         put(&mut out, "PASS\n");
     } else {
-        put_i64(&mut out, fails as i64);
+        put_u32(&mut out, fails);
         put(&mut out, " FAILED\n");
     }
-    io::stdout().write_all(out.as_slice())?;
-    Ok(if fails == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    (out, fails)
+}
+
+#[unconfined]
+#[partial]
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    let path = match args.get(1) {
+        Some(p) => p.clone(),
+        None => {
+            let _ = io::stderr().write_all("usage: cases PATH/TO/vectors.txt\n".as_bytes());
+            return ExitCode::from(2);
+        }
+    };
+    let text = match fs::read(path.as_str()) {
+        Ok(t) => t,
+        Err(_) => {
+            let _ = io::stderr().write_all("cannot read the vectors file\n".as_bytes());
+            return ExitCode::from(2);
+        }
+    };
+    let (out, fails) = report(text.as_slice());
+    let _ = io::stdout().write_all(out.as_slice());
+    if fails == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

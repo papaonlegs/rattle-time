@@ -55,7 +55,7 @@ Rattle has no package registry yet, so depend on this crate the way Bazel module
 In your `MODULE.bazel`:
 
 ```starlark
-bazel_dep(name = "rattle_time", version = "0.1.0")
+bazel_dep(name = "rattle_time", version = "0.1.1")
 git_override(
     module_name = "rattle_time",
     remote = "https://github.com/papaonlegs/rattle-time.git",
@@ -177,6 +177,17 @@ weight it toward the places where calendar code usually breaks:
 - Dec 31 23:59:59 and Jan 1 00:00:00 for about 280 years;
 - the first and last second of every month in about 30 chosen years;
 - the 32-bit boundaries `±2^31` and `2^32`.
+
+The harness is plain Rattle too (since 0.1.1). Every check is a `#[total]`
+function that writes into a report buffer, so the build proves the checks
+can't panic or hang whatever `vectors.txt` holds; a malformed vector line is
+reported as a failure rather than aborting. Only `main`, which reads the file
+and prints, is `#[unconfined] #[partial]`. These planted bugs were each caught
+(exit 1) and then reverted:
+
+- dropping the 400-year exception from `is_leap_year`: thousands of
+  differential failures;
+- letting `parse` accept a lower-case `z`: `reject lower-case z` fails.
 
 ## What is proven, and what is only tested
 
